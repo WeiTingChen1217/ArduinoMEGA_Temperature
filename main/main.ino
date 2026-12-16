@@ -6,6 +6,8 @@
 #include <RTClib.h>
 #include <Arduino_FreeRTOS.h>
 #include <semphr.h>
+#include <stddef.h>
+#include "reading_font.h"
 
 
 LCDWIKI_KBV mylcd(ILI9481, 40, 38, 39, -1, 41);
@@ -15,8 +17,10 @@ const char FILENAME[] = "temp.csv";
 
 #define BLACK   0x0000
 #define WHITE   0xFFFF
-#define YELLOW  0xFFE0
-#define CYAN    0x07FF
+#define TEMP_COLOR 0xA2E0
+#define HUM_COLOR  0x0351
+#define TEXT_COLOR 0x3186
+#define AXIS_COLOR 0x8410
 #define RED     0xF800
 
 #define DHTPIN A0
@@ -24,36 +28,35 @@ const char FILENAME[] = "temp.csv";
 DHT dht(DHTPIN, DHTTYPE);
 
 const int chipSelect = 53;
-const int MAX_RECORDS = 480;
+const int MAX_RECORDS = 720;
+const uint32_t GRAPH_WINDOW_SECONDS = 12UL * 60UL * 60UL;
+volatile bool topLineNeedsRedraw = true;
 
 int GRAPH_X = 85;
 int GRAPH_Y = 80;
 int GRAPH_W = 0;
 int GRAPH_H = 160;
 int GRAPH_BOTTOM = 0;
-// 軸線下緣到螢幕底：刻度 5px、HH:MM 從 +10 起、字高 16、再留 2px
-const int GRAPH_TIME_LABEL_H = 28;
+const int GRAPH_PLOT_HEIGHT = 160;
+// 軸線下緣到螢幕底：時間軸標籤與最底列的燒錄時間。
+const int GRAPH_TIME_LABEL_H = 42;
 
-#define TEMP_MIN 22
-#define TEMP_MAX 35
+#define TEMP_MIN 20
+#define TEMP_MAX 30
 #define HUM_MIN 45
 #define HUM_MAX 80
 
 DateTime start_time;
+DateTime burn_time;
 unsigned long start_millis;
 const char LAST_TIME_FILE[] = "lasttime.txt";  // 存啟動時間
+const char BURN_TIME_FILE[] = "burntime.txt";
 
 
 #define BUTTON_PIN A2
 
 volatile bool button_pressed = false;
 bool screen_on = true;
-
-struct GraphTick {
-  int x;
-  uint8_t hh;
-  uint8_t mm;
-};
 
 struct Record {
   DateTime time;
@@ -67,7 +70,8 @@ SemaphoreHandle_t lcdMutex;
 
 #define DISPLAY_TASK_SIZE 1280
 #define RECORD_TASK_SIZE 1280
-#define GRAPH_POINT_MAX 400
+#define BUTTON_TASK_SIZE 768
+#define GRAPH_POINT_MAX 256
 #define TRIM_MARGIN 50
 const char CSV_HEADER[] = "Timestamp,Temperature_C,Humidity_%";
 const char TEMP_NAME[] = "temp.tmp";
@@ -76,6 +80,7 @@ const char TRIM_READY[] = "trim.rdy";
 // 只留畫面上看得到的那段。畫線時不再握著 SD 鎖，也不用 String。
 int16_t graphTemp10[GRAPH_POINT_MAX];
 uint8_t graphHum[GRAPH_POINT_MAX];
+uint8_t graphX[GRAPH_POINT_MAX];
 volatile bool graphDirty = true;
 
 static char sdBlock[128];
@@ -85,10 +90,12 @@ TimeAdjustMode adjustMode = NONE;
 
 unsigned long adjustStartMillis = 0;
 DateTime adjustTime;  // 暫存調整中的時間
-volatile bool isAdjustingTime = false;
 
 bool force_set_compile_time = false;
 
+static void loadOrUpdateBurnTime();
+static void drawBurnTimeLabelUnlocked();
+static bool clearWhiteRegion(int x, int y, int width, int height);
 
 static bool takeSd(uint16_t timeoutMs) {
   return xSemaphoreTake(sdMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
@@ -112,6 +119,22 @@ static void yieldWhileSdBusy() {
   }
 }
 
+static bool clearWhiteRegion(int x, int y, int width, int height) {
+  int screenWidth = mylcd.Get_Display_Width();
+  int screenHeight = mylcd.Get_Display_Height();
+  if (x < 0 || y < 0 || width <= 0 || height <= 0 ||
+      x + width > screenWidth || y + height > screenHeight) return false;
+  if (!takeLcd(8000)) {
+    Serial.println(F("[display] LCD busy while clearing"));
+    return false;
+  }
+
+  mylcd.Set_Draw_color(WHITE);
+  mylcd.Fill_Rectangle(x, y, x + width - 1, y + height - 1);
+  giveLcd();
+  return true;
+}
+
 static int countAllLines(File& file) {
   int lines = 0;
   bool partial = false;
@@ -133,15 +156,6 @@ static int countAllLines(File& file) {
   }
   if (partial) lines++;
   return lines;
-}
-
-static int countDataLinesUnlocked() {
-  File file = SD.open(FILENAME, FILE_READ);
-  if (!file) return 0;
-  int lines = countAllLines(file);
-  file.close();
-  if (lines <= 0) return 0;
-  return lines - 1;
 }
 
 static File* lineFile = NULL;
@@ -291,6 +305,10 @@ void setup() {
   // 初始化 SD 卡互斥鎖
   sdMutex = xSemaphoreCreateMutex();
   lcdMutex = xSemaphoreCreateMutex();
+  if (sdMutex == NULL || lcdMutex == NULL) {
+    Serial.println(F("[boot] 無法配置 SD/LCD mutex"));
+    while (1) {}
+  }
 
   
   pinMode(BUTTON_PIN, INPUT_PULLUP);
@@ -305,8 +323,16 @@ void setup() {
   int screen_h = mylcd.Get_Display_Height();
   GRAPH_W = screen_w - GRAPH_X - 20;
   GRAPH_BOTTOM = screen_h - GRAPH_TIME_LABEL_H;
-  if (GRAPH_BOTTOM < GRAPH_Y + 40) GRAPH_BOTTOM = GRAPH_Y + 40;
-  GRAPH_H = GRAPH_BOTTOM - GRAPH_Y;
+  GRAPH_H = GRAPH_PLOT_HEIGHT;
+  GRAPH_Y = GRAPH_BOTTOM - GRAPH_H;
+  if (GRAPH_Y < 90) {
+    GRAPH_Y = 90;
+    GRAPH_H = GRAPH_BOTTOM - GRAPH_Y;
+  }
+  if (GRAPH_H < 40) {
+    GRAPH_H = 40;
+    GRAPH_Y = GRAPH_BOTTOM - GRAPH_H;
+  }
 
   dht.begin();
   pinMode(chipSelect, OUTPUT);
@@ -320,93 +346,27 @@ void setup() {
 
   recoverHistoryFile();
 
+  loadOrUpdateBurnTime();
+
   // --------------- 時間初始化 -----------------
   compareAndSetStartTime();   // 取代原本的 loadLastTime + parseCompileTime
   // --------------------------------------------
 
+  mylcd.Set_Draw_color(WHITE);
+  mylcd.Fill_Screen(WHITE);
   drawUI();
 
-  // === 關鍵：開機自動補滿 480 筆假資料 ===
-  ensureFullData();
-//  drawGraphFromSD();
-  // 建立任務（堆疊加大）
-  xTaskCreate(TaskRecordSensor, "RecordSensor", RECORD_TASK_SIZE, NULL, 2, NULL);
-  xTaskCreate(TaskUpdateDisplay, "UpdateDisplay", DISPLAY_TASK_SIZE, NULL, 1, NULL);
+  // 建立任務
+  if (xTaskCreate(TaskRecordSensor, "RecordSensor", RECORD_TASK_SIZE, NULL, 2, NULL) != pdPASS) {
+    Serial.println(F("[boot] RecordSensor task 建立失敗"));
+  }
+  if (xTaskCreate(TaskUpdateDisplay, "UpdateDisplay", DISPLAY_TASK_SIZE, NULL, 1, NULL) != pdPASS) {
+    Serial.println(F("[boot] UpdateDisplay task 建立失敗"));
+  }
   // xTaskCreate(TaskSerialCommand, "SerialCmd", 1024, NULL, 1, NULL);
-  xTaskCreate(TaskButtonHandler, "ButtonHandler", 1024, NULL, 1, NULL);  // 新增按鈕處理任務
-}
-
-void ensureFullData() {
-  if (!takeSd(5000)) {
-    Serial.println("[ERROR] 無法取得 SD mutex，跳過補資料");
-    return;
+  if (xTaskCreate(TaskButtonHandler, "ButtonHandler", BUTTON_TASK_SIZE, NULL, 1, NULL) != pdPASS) {
+    Serial.println(F("[boot] ButtonHandler task 建立失敗"));
   }
-
-  int currentLines = countDataLinesUnlocked();
-
-  if (currentLines >= MAX_RECORDS) {
-    Serial.print("資料已足夠:");
-    Serial.print(currentLines);
-    Serial.println(" 筆，無需補充");
-    giveSd();
-    return;
-  }
-
-  Serial.print("資料不足（");
-  Serial.print(currentLines);
-  Serial.print(" 筆），開始補滿至 ");
-  Serial.print(MAX_RECORDS);
-  Serial.println(" 筆...");
-
-  // 準備寫入（追加模式）
-  File file = SD.open(FILENAME, FILE_WRITE);
-  if (!file) {
-    Serial.println("無法開啟 temp.csv");
-    giveSd();
-    return;
-  }
-
-  // 確保有 header
-  if (file.size() == 0) {
-    file.println(CSV_HEADER);
-  } else {
-    // 跳過 header，定位到最後
-    file.seek(file.size());
-  }
-
-  // 計算要補多少筆
-  int toFill = MAX_RECORDS - currentLines;
-
-  // 從「現在時間」往前推
-  DateTime now = getCurrentTime();
-  DateTime baseTime = now - TimeSpan(0, currentLines + toFill - 1, 0, 0);
-
-  for (int i = 0; i < toFill; i++) {
-    DateTime t = baseTime + TimeSpan(0, i, 0, 0);
-
-    // 假溫度：正弦波 + 噪聲
-    float temp = 24.0 + 3.0 * sin((currentLines + i) * 0.13) + random(-80, 81) / 100.0;
-    temp = constrain(temp, 22.0, 30.0);
-
-    // 假濕度：週期變化
-    int hum = 70 + 20 * sin((currentLines + i) * 0.08);
-    hum = constrain(hum, 50, 100);
-
-    char timestamp[20];
-    sprintf(timestamp, "%04d-%02d-%02d %02d:%02d:00",
-            t.year(), t.month(), t.day(), t.hour(), t.minute());
-
-    file.print(timestamp);
-    file.print(",");
-    file.print(temp, 1);
-    file.print(",");
-    file.println(hum);
-  }
-
-  file.close();
-  Serial.print("補充完成！總筆數：");
-  Serial.println(countDataLinesUnlocked());
-  giveSd();
 }
 
 /**
@@ -477,6 +437,80 @@ DateTime parseCompileTime() {
   static const char month_names[] = "JanFebMarAprMayJunJulAugSepOctNovDec";
   mo = (strstr(month_names, sm) - month_names) / 3 + 1;
   return DateTime(y, mo, d, h, mi, s);
+}
+
+static bool isValidBurnTime(int y, int mo, int d, int h, int mi, int s) {
+  if (y < 2000 || y > 2099 || mo < 1 || mo > 12 ||
+      d < 1 || h < 0 || h > 23 || mi < 0 || mi > 59 ||
+      s < 0 || s > 59) return false;
+  if (mo == 2) {
+    bool leapYear = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+    return d <= (leapYear ? 29 : 28);
+  }
+  if (mo == 4 || mo == 6 || mo == 9 || mo == 11) return d <= 30;
+  return d <= 31;
+}
+
+static void writeBurnTime(DateTime time) {
+  SD.remove(BURN_TIME_FILE);
+  File file = SD.open(BURN_TIME_FILE, FILE_WRITE);
+  if (!file) {
+    Serial.println(F("[burn] 無法建立 burntime.txt"));
+    return;
+  }
+  char buf[24];
+  int len = snprintf(buf, sizeof(buf), "%04d-%02d-%02d %02d:%02d:%02d",
+                     time.year(), time.month(), time.day(),
+                     time.hour(), time.minute(), time.second());
+  size_t wrote = file.println(buf);
+  if (len != 19 || wrote != (size_t)len + 2) {
+    Serial.println(F("[burn] 無法寫入 burntime.txt"));
+  }
+  file.close();
+}
+
+static void loadOrUpdateBurnTime() {
+  DateTime compiled = parseCompileTime();
+  DateTime saved;
+  bool savedValid = false;
+
+  File file = SD.open(BURN_TIME_FILE, FILE_READ);
+  if (file) {
+    char buf[24];
+    size_t len = file.readBytesUntil('\n', buf, sizeof(buf) - 1);
+    buf[len] = '\0';
+    file.close();
+
+    int y, mo, d, h, mi, s;
+    if (sscanf(buf, "%04d-%02d-%02d %02d:%02d:%02d",
+               &y, &mo, &d, &h, &mi, &s) == 6 &&
+        isValidBurnTime(y, mo, d, h, mi, s)) {
+      saved = DateTime(y, mo, d, h, mi, s);
+      savedValid = true;
+    }
+  }
+
+  if (!savedValid || compiled.unixtime() >= saved.unixtime()) {
+    burn_time = compiled;
+    writeBurnTime(burn_time);
+  } else {
+    burn_time = saved;
+  }
+}
+
+static void drawBurnTimeLabelUnlocked() {
+  char buf[32];
+  snprintf(buf, sizeof(buf), "Burn: %04d-%02d-%02d %02d:%02d",
+           burn_time.year(), burn_time.month(), burn_time.day(),
+           burn_time.hour(), burn_time.minute());
+  int textWidth = strlen(buf) * 6;
+  int screenWidth = mylcd.Get_Display_Width();
+  int x = screenWidth - textWidth - 4;
+  int y = mylcd.Get_Display_Height() - 9;
+  mylcd.Set_Text_Size(1);
+  mylcd.Set_Text_colour(TEXT_COLOR);
+  mylcd.Set_Text_Back_colour(TEXT_COLOR);
+  mylcd.Print_String(buf, x, y);
 }
 
 bool loadLastTime() {
@@ -649,7 +683,7 @@ void loop() {
   static unsigned long last_display = 0;
   if (millis() - last_display > 1000) {
     last_display = millis();
-    updateTopLine(now);
+    updateTopLine(t, h);
   }
 
   if (Serial.available()) {
@@ -665,7 +699,7 @@ void loop() {
 
 void checkStack(const char* taskName) {
   UBaseType_t stackLeft = uxTaskGetStackHighWaterMark(NULL);
-  if (stackLeft >= 16) return;
+  if (stackLeft >= 128) return;
 
   struct Mark {
     const char* name;
@@ -693,6 +727,7 @@ void TaskRecordSensor(void *pvParameters) {
   TickType_t lastWakeTime = xTaskGetTickCount();
 
   static unsigned long lastLogMillis = 0;
+  static bool firstLogPending = true;
   static unsigned long lastDriftPrint = 0;
 
   for (;;) {
@@ -707,14 +742,14 @@ void TaskRecordSensor(void *pvParameters) {
     }
 
     if (!isnan(t) && !isnan(h) && t > -40 && t < 80 && h >= 0 && h <= 100) {
-      if (!isAdjustingTime) {
-        updateTopLine(t, h, now);  // ✅ 每 2 秒更新畫面
-      }
-
+      updateTopLine(t, h);
 
       // 寫入失敗就留到下一輪再試，不要把這一次計時吃掉
-      if (millis() - lastLogMillis >= 60000UL) {
-        if (logToSD(t, h, now)) lastLogMillis = millis();
+      if (firstLogPending || millis() - lastLogMillis >= 60000UL) {
+        if (logToSD(t, h, now)) {
+          lastLogMillis = millis();
+          firstLogPending = false;
+        }
       }
     } else {
       Serial.println("[RecordSensor] 感測值異常");
@@ -825,7 +860,6 @@ void TaskButtonHandler(void *pvParameters) {
     
     if (currentState == HIGH && lastState == LOW) {
       unsigned long pressDuration = now - lastPressMillis;
-      isAdjustingTime = true;
 
       if (pressDuration >= LONG_PRESS_DURATION) {
         // 長按：切換模式
@@ -851,7 +885,6 @@ void TaskButtonHandler(void *pvParameters) {
           Serial.print("小時 +1 "); Serial.println(adjustTime.hour());
         }
       }
-      drawTimeAdjustHint(adjustMode, adjustTime);
     }
     
     // timeout
@@ -863,7 +896,6 @@ void TaskButtonHandler(void *pvParameters) {
       logTimeSync(start_time);
       Serial.println("校時完成並儲存");
       adjustMode = NONE;
-      isAdjustingTime = false;
     }
     
     lastState = currentState;
@@ -872,55 +904,6 @@ void TaskButtonHandler(void *pvParameters) {
 
     vTaskDelay(50 / portTICK_PERIOD_MS);
   }
-}
-
-void clearTopLineArea() {
-  int screen_w = mylcd.Get_Display_Width();
-  int section_w = screen_w / 5;
-  int center_datetime = section_w * 3 / 2;
-  int center_temp = section_w * 3 + section_w / 2;
-  int center_hum = section_w * 4 + section_w / 2;
-
-  uint8_t text_size = 4;
-  int char_w = 6 * text_size;
-
-  // 清空三個區塊（用空白字串覆蓋）
-  printWithBackground("        ", center_datetime - 8 * char_w / 2, 40, BLACK, BLACK, text_size);
-  printWithBackground("        ", center_temp - 8 * char_w / 2, 40, BLACK, BLACK, text_size);
-  printWithBackground("        ", center_hum - 8 * char_w / 2, 40, BLACK, BLACK, text_size);
-}
-
-
-void drawTimeAdjustHint(TimeAdjustMode mode, DateTime time) {
-  int screen_w = mylcd.Get_Display_Width();
-  int section_w = screen_w / 5;
-
-  int center_datetime = section_w * 3 / 2;       // 左 3/5 的中間
-  int center_temp = section_w * 3 + section_w / 2; // 第 4 等分
-  int center_hum = section_w * 4 + section_w / 2;  // 第 5 等分
-
-  clearTopLineArea();
-
-  uint8_t text_size = 4;
-  int char_w = 6 * text_size;
-
-  // 顯示時間 + 日期
-  char datetime_str[20];
-  sprintf(datetime_str, "%02d:%02d %02d/%02d", time.hour(), time.minute(), time.month(), time.day());
-  printWithBackground(datetime_str, center_datetime - strlen(datetime_str) * char_w / 2, 40, WHITE, BLACK, text_size);
-
-  // 顯示模式提示
-  const char* mode_str = "";
-  uint16_t mode_color = WHITE;
-  if (mode == ADJUST_MINUTE) {
-    mode_str = "ADJUST_MINUTE";
-    mode_color = YELLOW;
-  } else if (mode == ADJUST_HOUR) {
-    mode_str = "ADJUST_HOUR";
-    mode_color = RED;
-  }
-
-  printWithBackground(mode_str, center_temp - strlen(mode_str) * char_w / 2, 40, mode_color, BLACK, text_size);
 }
 
 void toggleScreen() {
@@ -964,87 +947,174 @@ bool clearCSV() {
 }
 
 void drawUI() {
-  if (!takeLcd(2000)) return;
-  mylcd.Fill_Screen(BLACK);
+  int screenWidth = mylcd.Get_Display_Width();
+  int screenHeight = mylcd.Get_Display_Height();
+  if (!clearWhiteRegion(0, 0, screenWidth, screenHeight)) {
+    Serial.println(F("[ui] unable to clear screen"));
+    return;
+  }
+  if (!takeLcd(2000)) {
+    Serial.println(F("[ui] LCD busy"));
+    return;
+  }
+  const char title[] = "12-Hour Temp/Hum Monitor";
   mylcd.Set_Text_Size(2);
-  mylcd.Set_Text_colour(WHITE);
-  mylcd.Set_Text_Back_colour(BLACK);
-  mylcd.Print_String("12-Hour Temp/Hum Monitor", 10, 10);
+  mylcd.Set_Text_colour(TEXT_COLOR);
+  mylcd.Set_Text_Back_colour(TEXT_COLOR);
+  mylcd.Print_String(title, (screenWidth - strlen(title) * 12) / 2, 10);
   drawAxes();
   drawYAxisLabels();
+  drawBurnTimeLabelUnlocked();
   giveLcd();
+  topLineNeedsRedraw = true;
 }
 
 void drawAxes() {
-  mylcd.Set_Draw_color(WHITE);
+  mylcd.Set_Draw_color(AXIS_COLOR);
   mylcd.Draw_Rectangle(GRAPH_X - 1, GRAPH_Y - 1, GRAPH_X + GRAPH_W + 1, GRAPH_BOTTOM + 1);
 
-  mylcd.Set_Text_Size(2);
   for (int t = TEMP_MIN;;) {
     int label = (TEMP_MAX - t < 2) ? TEMP_MAX : t;
     int y = tempToY(label);
-    mylcd.Set_Text_colour(YELLOW);
-    mylcd.Set_Text_Back_colour(BLACK);
     mylcd.Draw_Fast_HLine(GRAPH_X - 5, y, 5);
     if (label == TEMP_MAX) break;
     t += 2;
   }
   for (int h = HUM_MIN; h <= HUM_MAX; h += 10) {
     int y = humToY(h);
-    mylcd.Set_Text_colour(CYAN);
-    mylcd.Set_Text_Back_colour(BLACK);
     mylcd.Draw_Fast_HLine(GRAPH_X - 5, y, 5);
   }
 }
 
-void updateTopLine(float t, float h, DateTime now) {
-  char datetime_str[20];
-  sprintf(datetime_str, "%02d:%02d %02d/%02d", now.hour(), now.minute(), now.month(), now.day());
+static bool getReadingGlyph(char character, uint8_t* width, uint16_t* offset) {
+  const uint8_t glyphCount = sizeof(READING_GLYPHS) / sizeof(READING_GLYPHS[0]);
+  for (uint8_t i = 0; i < glyphCount; i++) {
+    uint_farptr_t glyphAddress = pgm_get_far_address(READING_GLYPHS) +
+                                (uint32_t)i * sizeof(ReadingGlyph);
+    if ((char)pgm_read_byte_far(glyphAddress + offsetof(ReadingGlyph, character)) == character) {
+      *width = pgm_read_byte_far(glyphAddress + offsetof(ReadingGlyph, width));
+      *offset = pgm_read_word_far(glyphAddress + offsetof(ReadingGlyph, offset));
+      return true;
+    }
+  }
+  return false;
+}
 
+static int readingTextWidth(const char* text) {
+  int width = 0;
+  bool hasGlyph = false;
+  while (*text) {
+    uint8_t glyphWidth;
+    uint16_t offset;
+    if (getReadingGlyph(*text, &glyphWidth, &offset)) {
+      if (hasGlyph) width += READING_FONT_SPACING;
+      width += glyphWidth;
+      hasGlyph = true;
+    }
+    text++;
+  }
+  return width;
+}
+
+static uint8_t readingCoverage(uint_farptr_t bitmapAddress, uint16_t offset,
+                               uint8_t rowBytes, uint8_t row, uint8_t column) {
+  uint32_t byteOffset = (uint32_t)offset + (uint32_t)row * rowBytes + column / 2;
+  uint8_t packed = pgm_read_byte_far(bitmapAddress + byteOffset);
+  return (column & 1) ? packed & 0x0F : packed >> 4;
+}
+
+static uint16_t blendReadingColor(uint16_t color, uint8_t coverage) {
+  uint8_t inverse = 15 - coverage;
+  uint8_t red = (((color >> 11) & 0x1F) * coverage + 31 * inverse + 7) / 15;
+  uint8_t green = (((color >> 5) & 0x3F) * coverage + 63 * inverse + 7) / 15;
+  uint8_t blue = ((color & 0x1F) * coverage + 31 * inverse + 7) / 15;
+  return ((uint16_t)red << 11) | ((uint16_t)green << 5) | blue;
+}
+
+static void drawReadingTextUnlocked(const char* text, int x, int y, uint16_t color) {
+  uint16_t colorRow[READING_FONT_MAX_WIDTH];
+  uint_farptr_t bitmapAddress = pgm_get_far_address(READING_FONT_BITMAP);
+  int cursor = 0;
+  while (*text) {
+    uint8_t glyphWidth;
+    uint16_t offset;
+    if (!getReadingGlyph(*text, &glyphWidth, &offset)) {
+      text++;
+      continue;
+    }
+
+    uint8_t rowBytes = (glyphWidth + 1) / 2;
+    for (uint8_t row = 0; row < READING_FONT_HEIGHT; row++) {
+      for (uint8_t column = 0; column < glyphWidth; column++) {
+        uint8_t coverage = readingCoverage(bitmapAddress, offset, rowBytes, row, column);
+        colorRow[column] = blendReadingColor(color, coverage);
+      }
+
+      uint8_t column = 0;
+      while (column < glyphWidth) {
+        while (column < glyphWidth &&
+               readingCoverage(bitmapAddress, offset, rowBytes, row, column) == 0) column++;
+        uint8_t start = column;
+        while (column < glyphWidth &&
+               readingCoverage(bitmapAddress, offset, rowBytes, row, column) != 0) column++;
+        uint8_t run = column - start;
+        if (run > 0) {
+          mylcd.Set_Addr_Window(x + cursor + start, y + row,
+                                x + cursor + column - 1, y + row);
+          mylcd.Push_Any_Color(colorRow + start, run, true, 0);
+        }
+      }
+    }
+
+    cursor += glyphWidth + READING_FONT_SPACING;
+    text++;
+  }
+}
+
+void updateTopLine(float t, float h) {
   char temp_str[12];
   sprintf(temp_str, "%dC", (int)t);
 
   char hum_str[8];
   sprintf(hum_str, "%d%%", (int)h);
 
-  static char last_datetime[20] = "";
   static char last_temp[12] = "";
   static char last_hum[8] = "";
 
-  bool changed = strcmp(datetime_str, last_datetime) != 0 ||
-                 strcmp(temp_str, last_temp) != 0 ||
+  bool changed = strcmp(temp_str, last_temp) != 0 ||
                  strcmp(hum_str, last_hum) != 0;
 
-  if (!changed) return;
+  if (!changed && !topLineNeedsRedraw) return;
 
   int screen_w = mylcd.Get_Display_Width();
-  int section_w = screen_w / 5;
+  int availableWidth = screen_w - GRAPH_X;
+  int tempFieldWidth = availableWidth / 2;
+  int humFieldX = GRAPH_X + tempFieldWidth;
+  int humFieldWidth = screen_w - humFieldX;
+  int tempWidth = readingTextWidth(temp_str);
+  int humWidth = readingTextWidth(hum_str);
+  if (tempWidth > tempFieldWidth || humWidth > humFieldWidth) {
+    Serial.println(F("[display] readout does not fit"));
+    return;
+  }
 
-  int center_datetime = section_w * 3 / 2;       // 左 3/5 的中間
-  int center_temp = section_w * 3 + section_w / 2; // 第 4 等分
-  int center_hum = section_w * 4 + section_w / 2;  // 第 5 等分
+  int text_y = GRAPH_Y - READING_FONT_HEIGHT - 2;
+  int temp_x = GRAPH_X + (tempFieldWidth - tempWidth) / 2;
+  int hum_x = humFieldX + (humFieldWidth - humWidth) / 2;
+  if (!clearWhiteRegion(GRAPH_X, text_y, screen_w - GRAPH_X, READING_FONT_HEIGHT)) {
+    Serial.println(F("[display] cannot clear readout background"));
+    return;
+  }
+  if (!takeLcd(8000)) return;
+  drawReadingTextUnlocked(temp_str, temp_x, text_y, TEMP_COLOR);
+  drawReadingTextUnlocked(hum_str, hum_x, text_y, HUM_COLOR);
+  giveLcd();
 
-  clearTopLineArea();
-
-  uint8_t text_size = 4;
-  int char_w = 6 * text_size;
-
-  // 顯示時間 + 日期
-  printWithBackground(datetime_str, center_datetime - strlen(datetime_str) * char_w / 2, 40, WHITE, BLACK, text_size);
-
-  // 顯示溫度與濕度
-  printWithBackground(temp_str, center_temp - strlen(temp_str) * char_w / 2, 40, YELLOW, BLACK, text_size);
-  printWithBackground(hum_str, center_hum - strlen(hum_str) * char_w / 2, 40, CYAN, BLACK, text_size);
-
-  strcpy(last_datetime, datetime_str);
   strcpy(last_temp, temp_str);
   strcpy(last_hum, hum_str);
+  topLineNeedsRedraw = false;
 
-  // 🔧 新增序列輸出
-  // [TopLine] 13:28 12/24 | 26C | 60%
   Serial.print("[TopLine] ");
-  Serial.print(datetime_str);
-  Serial.print(" | ");
   Serial.print(temp_str);
   Serial.print(" | ");
   Serial.println(hum_str);
@@ -1209,7 +1279,8 @@ void drawYAxisLabels() {
   for (int t = TEMP_MIN;;) {
     int label = (TEMP_MAX - t < 2) ? TEMP_MAX : t;
     int y = tempToY(label);
-    mylcd.Set_Text_colour(YELLOW);
+    mylcd.Set_Text_colour(TEMP_COLOR);
+    mylcd.Set_Text_Back_colour(TEMP_COLOR);
     char buf[8];
     sprintf(buf, "%dC", label);
     mylcd.Print_String(buf, 0, y - 6);
@@ -1219,29 +1290,27 @@ void drawYAxisLabels() {
 
   for (int h = HUM_MIN; h <= HUM_MAX; h += 10) {
     int y = humToY(h);
-    mylcd.Set_Text_colour(CYAN);
+    mylcd.Set_Text_colour(HUM_COLOR);
+    mylcd.Set_Text_Back_colour(HUM_COLOR);
     char buf[8];
     sprintf(buf, "%d%%", h);
     mylcd.Print_String(buf, 40, y - 6);
   }
 }
 
-static bool parseHistoryLine(const char* line, uint8_t* hh, uint8_t* mm, int16_t* temp10, uint8_t* hum) {
+static bool parseHistoryLine(const char* line, uint32_t* timestamp, int16_t* temp10, uint8_t* hum) {
   int y, mo, d, h, mi;
   const char* comma = strchr(line, ',');
   if (!comma) return false;
   if (sscanf(line, "%d-%d-%d %d:%d", &y, &mo, &d, &h, &mi) != 5) return false;
   const char* comma2 = strchr(comma + 1, ',');
   if (!comma2) return false;
+  if (y < 2000 || y > 2099 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+      h < 0 || h > 23 || mi < 0 || mi > 59) return false;
 
   float temp = atof(comma + 1);
   float humidity = atof(comma2 + 1);
-  if (h < 0) h = 0;
-  if (h > 23) h = 23;
-  if (mi < 0) mi = 0;
-  if (mi > 59) mi = 59;
-  *hh = (uint8_t)h;
-  *mm = (uint8_t)mi;
+  *timestamp = DateTime(y, mo, d, h, mi, 0).unixtime();
 
   float scaled = temp * 10.0f;
   *temp10 = (int16_t)(scaled >= 0 ? scaled + 0.5f : scaled - 0.5f);
@@ -1252,62 +1321,76 @@ static bool parseHistoryLine(const char* line, uint8_t* hh, uint8_t* mm, int16_t
   return true;
 }
 
-static int loadGraphPoints(GraphTick* ticks, int tickCapacity, int* tickCount) {
-  *tickCount = 0;
+static int loadGraphPoints() {
   File file = SD.open(FILENAME, FILE_READ);
   if (!file) return -1;
 
-  int totalLines = countAllLines(file);
+  lineReaderStart(&file);
+  char line[64];
+  if (!readCsvLine(line, sizeof(line))) {
+    file.close();
+    lineFile = NULL;
+    return 0;
+  }
+  uint32_t latestTimestamp = 0;
+  bool foundTimestamp = false;
+  uint32_t timestamp;
+  int16_t temp10;
+  uint8_t hum;
+  while (readCsvLine(line, sizeof(line))) {
+    if (parseHistoryLine(line, &timestamp, &temp10, &hum)) {
+      latestTimestamp = timestamp;
+      foundTimestamp = true;
+    }
+  }
   file.close();
-  int dataLines = totalLines > 0 ? totalLines - 1 : 0;
-  if (dataLines <= 0) return 0;
-
-  int keep = dataLines;
-  if (GRAPH_W > 0 && keep > GRAPH_W) keep = GRAPH_W;
-  if (keep > GRAPH_POINT_MAX) keep = GRAPH_POINT_MAX;
-  int skipData = dataLines - keep;
+  lineFile = NULL;
+  if (!foundTimestamp || GRAPH_W <= 0) return 0;
 
   file = SD.open(FILENAME, FILE_READ);
   if (!file) return -1;
   lineReaderStart(&file);
-
-  char line[64];
-  int skipped = 0;
-  int toSkip = skipData + 1;
-  while (skipped < toSkip) {
-    if (!readCsvLine(line, sizeof(line))) {
-      file.close();
-      lineFile = NULL;
-      return -1;
-    }
-    skipped++;
+  if (!readCsvLine(line, sizeof(line))) {
+    file.close();
+    lineFile = NULL;
+    return 0;
   }
 
-  int tickInterval = keep / 4;
-  if (tickInterval < 1) tickInterval = 1;
   int count = 0;
-  while (count < keep && readCsvLine(line, sizeof(line))) {
-    if (line[0] == '\0') continue;
-    uint8_t hh, mm, hum;
-    int16_t temp10;
-    if (!parseHistoryLine(line, &hh, &mm, &temp10, &hum)) continue;
-    graphTemp10[count] = temp10;
-    graphHum[count] = hum;
-    if (ticks != NULL && *tickCount < tickCapacity && (count % tickInterval) == 0) {
-      ticks[*tickCount].x = GRAPH_X + count;
-      ticks[*tickCount].hh = hh;
-      ticks[*tickCount].mm = mm;
-      (*tickCount)++;
+  while (readCsvLine(line, sizeof(line))) {
+    if (!parseHistoryLine(line, &timestamp, &temp10, &hum) ||
+        timestamp > latestTimestamp) continue;
+
+    uint32_t age = latestTimestamp - timestamp;
+    if (age > GRAPH_WINDOW_SECONDS) continue;
+    uint32_t fromLeft = GRAPH_W -
+                        age * (uint32_t)GRAPH_W / GRAPH_WINDOW_SECONDS;
+    uint8_t x = (uint8_t)(fromLeft * 255UL / (uint32_t)GRAPH_W);
+    if (count > 0 && x < graphX[count - 1]) continue;
+    if (count > 0 && x == graphX[count - 1]) {
+      graphTemp10[count - 1] = temp10;
+      graphHum[count - 1] = hum;
+    } else if (count < GRAPH_POINT_MAX) {
+      graphX[count] = x;
+      graphTemp10[count] = temp10;
+      graphHum[count] = hum;
+      count++;
     }
-    count++;
   }
   file.close();
   lineFile = NULL;
-  if (count <= 0) return -1;
   return count;
 }
 
-static void printText(const char* s, int x, int y, uint16_t textColor, uint16_t bgColor, uint8_t text_size) {
+static void printText(const char* s, int x, int y, uint16_t textColor, uint8_t text_size) {
+  mylcd.Set_Text_Size(text_size);
+  mylcd.Set_Text_colour(textColor);
+  mylcd.Set_Text_Back_colour(textColor);
+  mylcd.Print_String(s, x, y);
+}
+
+void printWithBackground(const char* s, int x, int y, uint16_t textColor, uint16_t bgColor, uint8_t text_size) {
+  if (!takeLcd(8000)) return;
   int char_w = 6 * text_size;
   int char_h = 8 * text_size;
   int text_w = strlen(s) * char_w;
@@ -1317,34 +1400,26 @@ static void printText(const char* s, int x, int y, uint16_t textColor, uint16_t 
   mylcd.Set_Text_colour(textColor);
   mylcd.Set_Text_Back_colour(bgColor);
   mylcd.Print_String(s, x, y);
-}
-
-void printWithBackground(const char* s, int x, int y, uint16_t textColor, uint16_t bgColor, uint8_t text_size) {
-  if (!takeLcd(8000)) return;
-  printText(s, x, y, textColor, bgColor, text_size);
   giveLcd();
 }
 
-static bool drawGraphPoints(int count, const GraphTick* ticks, int tickCount) {
+static bool drawGraphPoints(int count) {
   if (!takeLcd(8000)) {
     Serial.println(F("[draw] LCD busy"));
     return false;
   }
 
-  mylcd.Set_Draw_color(BLACK);
-  mylcd.Fill_Rectangle(GRAPH_X, GRAPH_Y, GRAPH_X + GRAPH_W, GRAPH_BOTTOM);
-
   int last_x = -1, last_temp_y = -1, last_hum_y = -1;
   int n = count;
   if (n > GRAPH_POINT_MAX) n = GRAPH_POINT_MAX;
   for (int i = 0; i < n; i++) {
-    int x = GRAPH_X + i;
+    int x = GRAPH_X + (uint32_t)graphX[i] * GRAPH_W / 255UL;
     int temp_y = tempToY(graphTemp10[i] / 10.0f);
     int hum_y = humToY((float)graphHum[i]);
     if (last_x >= 0) {
-      mylcd.Set_Draw_color(YELLOW);
+      mylcd.Set_Draw_color(TEMP_COLOR);
       mylcd.Draw_Line(last_x, last_temp_y, x, temp_y);
-      mylcd.Set_Draw_color(CYAN);
+      mylcd.Set_Draw_color(HUM_COLOR);
       mylcd.Draw_Line(last_x, last_hum_y, x, hum_y);
     }
     last_x = x;
@@ -1353,26 +1428,23 @@ static bool drawGraphPoints(int count, const GraphTick* ticks, int tickCount) {
   }
 
   if (last_x >= 0) {
-    mylcd.Set_Draw_color(YELLOW);
+    mylcd.Set_Draw_color(TEMP_COLOR);
     mylcd.Fill_Circle(last_x, last_temp_y, 2);
-    mylcd.Set_Draw_color(CYAN);
+    mylcd.Set_Draw_color(HUM_COLOR);
     mylcd.Fill_Circle(last_x, last_hum_y, 2);
   }
 
-  mylcd.Set_Draw_color(BLACK);
-  int label_bottom = GRAPH_BOTTOM + GRAPH_TIME_LABEL_H - 2;
-  int screen_h = mylcd.Get_Display_Height();
-  if (label_bottom >= screen_h) label_bottom = screen_h - 1;
-  mylcd.Fill_Rectangle(GRAPH_X, GRAPH_BOTTOM + 6, GRAPH_X + GRAPH_W, label_bottom);
-  for (int i = 0; i < tickCount; i++) {
-    mylcd.Draw_Fast_VLine(ticks[i].x, GRAPH_BOTTOM, 5);
-    char buf[6];
-    sprintf(buf, "%02d:%02d", ticks[i].hh, ticks[i].mm);
-    int text_w = strlen(buf) * 12;
-    int tx = ticks[i].x - text_w / 2;
-    tx = constrain(tx, 0, mylcd.Get_Display_Width() - text_w);
-    printText(buf, tx, GRAPH_BOTTOM + 10, WHITE, BLACK, 2);
+  mylcd.Set_Draw_color(AXIS_COLOR);
+  static const char* labels[] = {"-12h", "-9h", "-6h", "-3h", "now"};
+  int screen_w = mylcd.Get_Display_Width();
+  for (int i = 0; i < 5; i++) {
+    int x = GRAPH_X + GRAPH_W * i / 4;
+    mylcd.Draw_Fast_VLine(x, GRAPH_BOTTOM, 5);
+    int text_w = strlen(labels[i]) * 12;
+    int tx = constrain(x - text_w / 2, 0, screen_w - text_w);
+    printText(labels[i], tx, GRAPH_BOTTOM + 10, TEXT_COLOR, 2);
   }
+  drawBurnTimeLabelUnlocked();
 
   giveLcd();
   return true;
@@ -1384,10 +1456,16 @@ bool drawGraphFromSD() {
     return false;
   }
 
-  GraphTick ticks[5];
-  int tickCount = 0;
-  int count = loadGraphPoints(ticks, 5, &tickCount);
+  int count = loadGraphPoints();
   giveSd();
   if (count < 0) return false;
-  return drawGraphPoints(count, ticks, tickCount);
+  int labelTop = GRAPH_BOTTOM + 6;
+  int labelBottom = GRAPH_BOTTOM + GRAPH_TIME_LABEL_H - 2;
+  int screenHeight = mylcd.Get_Display_Height();
+  if (labelBottom >= screenHeight) labelBottom = screenHeight - 1;
+  if (!clearWhiteRegion(GRAPH_X, GRAPH_Y, GRAPH_W + 1, GRAPH_H + 1) ||
+      !clearWhiteRegion(GRAPH_X, labelTop, GRAPH_W + 1, labelBottom - labelTop + 1)) {
+    return false;
+  }
+  return drawGraphPoints(count);
 }
