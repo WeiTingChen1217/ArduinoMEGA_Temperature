@@ -1,90 +1,54 @@
-# Arduino Time Calibration - README
+# Temperature Monitor
 
-## 📌 專案說明
-這個專案包含一個 Python 程式 `Arduino_Time_Calibration.py`，用來與 Arduino 溝通並校正時間。  
-在 Linux 環境下，透過 **cron 排程**定期執行，確保 Arduino 的時間與系統時間保持一致。
+## Arduino 主程式
+
+- 主程式：`main.ino`，目標板為 Arduino Mega 2560，搭配 ILI9481 顯示器與 DHT11（A0）。
+- SD 卡 CS 使用 pin 53。
+- 請將 `BG.BMP` 放在 SD 卡根目錄：尺寸必須是 480×320，24-bit、未壓縮 BMP。程式直接從 SD 卡顯示，不會把圖片存入 flash。
+- SD 圖片上傳工具與操作步驟位於 `tools/SD_Uploader/`。
+- 溫度使用焦橘色、濕度使用深藍色；圖表軸線與時間刻度使用深灰色。
+
+## 時間校正工具
+
+`timeCalibrate.py` 在 Linux 上透過序列埠讀取 Arduino 時間；與系統時間差距超過 2 分鐘時才更新。
 
 ---
 
 ## ⚙️ 系統設定流程
 
-### 1. Python 程式
-- 主程式：`Arduino_Time_Calibration.py`  
-- 功能：
-  - 讀取 Arduino 回傳的時間  
-  - 與系統時間比對  
-  - 若誤差超過 2 分鐘，則更新 Arduino 時間  
+### 1. 安裝 Python 套件
+
+校時工具需要 `pyserial`：
+
+```bash
+python3 -m pip install pyserial
+```
 
 ### 2. Linux 排程 (cron)
 - 使用 `crontab -e` 新增排程：
   ```bash
-  0 * * * * /usr/bin/python3 /home/weiting/Documents/Arduino_Time_Calibration/Arduino_Time_Calibration.py
+  0 * * * * cd /path/to/Temperature/main && /usr/bin/python3 timeCalibrate.py
+  ```
 
-這行設定代表：每小時整點執行一次。
+請將 `/path/to/Temperature/main` 換成此資料夾的實際路徑。這行設定代表每小時整點執行一次；程式會在目前工作目錄的 `logs/` 建立紀錄，並保留最近三個 log 檔。
 
-## 🔑 常見問題與解決方式
+## 常見問題
 
-(1) 權限問題
+### 序列埠權限
 
-Arduino 裝置通常掛載在 /dev/ttyACM0，屬於 root:dialout 群組，權限為：
+若 `/dev/ttyACM0` 出現「Permission denied」，請確認使用者在 `dialout` 群組：
 
-crw-rw---- 1 root dialout ...
-
-一般使用者若不在 dialout 群組，會遇到「Permission denied」錯誤。
-
-解決方法：將使用者加入 dialout 群組
-
-sudo usermod -a -G dialout $USER
-
-登出再登入後生效。
-
-檢查是否已加入群組：
-
+```bash
+sudo usermod -a -G dialout "$USER"
 groups
+```
 
-若輸出中包含 dialout，代表已經有權限。
+加入群組後需重新登入。`timeCalibrate.py` 開啟序列埠時會重啟 Arduino，並等待 4 秒讓它完成啟動。
 
-(2) Arduino 自動重啟問題
+### 分析時鐘漂移
 
-預設情況下，Linux 打開序列埠會觸發 Arduino reset。
+`log_drift.py` 可分析 Tera Term 記錄檔：
 
-解決方法：建立 udev 規則 99-arduino.rules，關閉 HUPCL。
-
-### 1. 建立規則
-
-- 確認 Arduino 的 VID/PID，例如：
-    ```bash
-    Bus 001 Device 032: ID 2341:0042 Arduino SA Mega 2560 R3 (CDC ACM)
-
-- Vendor ID = 2341
-
-- Product ID = 0042
-
-### 2. 建立規則檔 /etc/udev/rules.d/99-arduino.rules：
--  
-    ```bash
-    # Arduino Mega 2560 R3 - Disable HUPCL to prevent auto-reset
-    ACTION=="add", SUBSYSTEM=="tty", ATTRS{idVendor}=="2341", ATTRS{idProduct}=="0042", RUN+="/bin/stty -F /dev/%E -hupcl"
-
-### 3. 重新載入規則：
-- 
-    ```bash
-    sudo udevadm control --reload-rules
-    sudo udevadm trigger
-
-拔掉 Arduino 再插回去，檢查：
-
-    ```bash
-    stty -F /dev/ttyACM0 -a | grep hupcl
-
-確認顯示 -hupcl 即代表設定成功。
-
-## ✅ 總結
-
-- Python 程式負責時間校正。
-
-- cron 排程確保定期執行。
-
-- 使用者必須在 dialout 群組，避免權限問題。
-
-- 透過 99-arduino.rules 關閉 HUPCL，避免 Arduino 每次打開序列埠時自動重啟。
+```bash
+python3 log_drift.py /path/to/teraterm.log
+```
