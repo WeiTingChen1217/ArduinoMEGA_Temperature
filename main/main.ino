@@ -17,10 +17,11 @@ const char FILENAME[] = "temp.csv";
 
 #define BLACK   0x0000
 #define WHITE   0xFFFF
-#define TEMP_COLOR 0xA2E0
-#define HUM_COLOR  0x0351
-#define TEXT_COLOR 0x3186
-#define AXIS_COLOR 0x8410
+#define TEMP_COLOR 0xE500
+#define HUM_COLOR  0x001F
+#define DARK_GRAY  0x5AEB
+#define TEXT_COLOR DARK_GRAY
+#define AXIS_COLOR DARK_GRAY
 #define RED     0xF800
 
 #define DHTPIN A0
@@ -76,6 +77,7 @@ SemaphoreHandle_t lcdMutex;
 const char CSV_HEADER[] = "Timestamp,Temperature_C,Humidity_%";
 const char TEMP_NAME[] = "temp.tmp";
 const char TRIM_READY[] = "trim.rdy";
+const char BACKGROUND_BMP[] = "BG.BMP";
 
 // 只留畫面上看得到的那段。畫線時不再握著 SD 鎖，也不用 String。
 int16_t graphTemp10[GRAPH_POINT_MAX];
@@ -84,6 +86,7 @@ uint8_t graphX[GRAPH_POINT_MAX];
 volatile bool graphDirty = true;
 
 static char sdBlock[128];
+static uint16_t backgroundRow[240];
 
 enum TimeAdjustMode { NONE, ADJUST_MINUTE, ADJUST_HOUR };
 TimeAdjustMode adjustMode = NONE;
@@ -95,7 +98,7 @@ bool force_set_compile_time = false;
 
 static void loadOrUpdateBurnTime();
 static void drawBurnTimeLabelUnlocked();
-static bool clearWhiteRegion(int x, int y, int width, int height);
+static bool drawBackgroundRegion(int x, int y, int width, int height);
 
 static bool takeSd(uint16_t timeoutMs) {
   return xSemaphoreTake(sdMutex, pdMS_TO_TICKS(timeoutMs)) == pdTRUE;
@@ -119,19 +122,107 @@ static void yieldWhileSdBusy() {
   }
 }
 
-static bool clearWhiteRegion(int x, int y, int width, int height) {
+static uint16_t readBmp16(File& file) {
+  int low = file.read();
+  int high = file.read();
+  if (low < 0 || high < 0) return 0xFFFF;
+  return (uint16_t)low | ((uint16_t)high << 8);
+}
+
+static uint32_t readBmp32(File& file) {
+  uint32_t low = readBmp16(file);
+  uint32_t high = readBmp16(file);
+  return low | (high << 16);
+}
+
+static bool drawBackgroundRegion(int x, int y, int regionWidth, int regionHeight) {
   int screenWidth = mylcd.Get_Display_Width();
   int screenHeight = mylcd.Get_Display_Height();
-  if (x < 0 || y < 0 || width <= 0 || height <= 0 ||
-      x + width > screenWidth || y + height > screenHeight) return false;
-  if (!takeLcd(8000)) {
-    Serial.println(F("[display] LCD busy while clearing"));
+  if (x < 0 || y < 0 || regionWidth <= 0 || regionHeight <= 0 ||
+      x + regionWidth > screenWidth || y + regionHeight > screenHeight ||
+      regionWidth > 480) return false;
+  if (!takeSd(8000)) {
+    Serial.println(F("[display] SD busy while restoring background"));
     return false;
   }
 
-  mylcd.Set_Draw_color(WHITE);
-  mylcd.Fill_Rectangle(x, y, x + width - 1, y + height - 1);
+  File bmp = SD.open(BACKGROUND_BMP, FILE_READ);
+  if (!bmp) {
+    giveSd();
+    Serial.println(F("[display] cannot open BG.BMP"));
+    return false;
+  }
+
+  bool valid = bmp.size() >= 54 && readBmp16(bmp) == 0x4D42;
+  uint32_t fileSize = readBmp32(bmp);
+  readBmp32(bmp);
+  uint32_t pixelOffset = readBmp32(bmp);
+  uint32_t dibSize = readBmp32(bmp);
+  int32_t bmpWidth = (int32_t)readBmp32(bmp);
+  int32_t bmpHeight = (int32_t)readBmp32(bmp);
+  uint16_t planes = readBmp16(bmp);
+  uint16_t depth = readBmp16(bmp);
+  uint32_t compression = readBmp32(bmp);
+  if (!valid || dibSize < 40 || pixelOffset < 54 || fileSize > bmp.size() ||
+      bmpWidth != screenWidth ||
+      (bmpHeight != screenHeight && bmpHeight != -screenHeight) ||
+      bmpWidth > 480 || planes != 1 || depth != 24 || compression != 0 ||
+      pixelOffset > fileSize) {
+    bmp.close();
+    giveSd();
+    Serial.println(F("[display] BG.BMP must be 24-bit uncompressed and match the display"));
+    return false;
+  }
+
+  uint32_t bmpHeightAbs = (uint32_t)screenHeight;
+  uint32_t rowBytes = ((uint32_t)bmpWidth * 3UL + 3UL) & ~3UL;
+  if (rowBytes > (fileSize - pixelOffset) / bmpHeightAbs) {
+    bmp.close();
+    giveSd();
+    Serial.println(F("[display] BG.BMP pixel data is incomplete"));
+    return false;
+  }
+
+  if (!takeLcd(8000)) {
+    bmp.close();
+    giveSd();
+    Serial.println(F("[display] LCD busy while restoring background"));
+    return false;
+  }
+
+  bool bottomUp = bmpHeight > 0;
+  for (int row = 0; row < regionHeight; row++) {
+    uint32_t screenY = (uint32_t)(y + row);
+    uint32_t fileY = bottomUp ? bmpHeightAbs - 1UL - screenY : screenY;
+    for (int column = 0; column < regionWidth;) {
+      int pixels = regionWidth - column;
+      if (pixels > 160) pixels = 160;
+      uint32_t offset = pixelOffset + fileY * rowBytes + (uint32_t)(x + column) * 3UL;
+      if (!bmp.seek(offset) ||
+          bmp.read((uint8_t*)backgroundRow, (uint16_t)(pixels * 3)) != pixels * 3) {
+        bmp.close();
+        giveLcd();
+        giveSd();
+        Serial.println(F("[display] failed reading BG.BMP row"));
+        return false;
+      }
+
+      for (int pixel = 0; pixel < pixels; pixel++) {
+        uint16_t rgbOffset = (uint16_t)pixel * 3;
+        uint8_t blue = ((uint8_t*)backgroundRow)[rgbOffset];
+        uint8_t green = ((uint8_t*)backgroundRow)[rgbOffset + 1];
+        uint8_t red = ((uint8_t*)backgroundRow)[rgbOffset + 2];
+        backgroundRow[pixel] = mylcd.Color_To_565(red, green, blue);
+      }
+      mylcd.Set_Addr_Window(x + column, y + row, x + column + pixels - 1, y + row);
+      mylcd.Push_Any_Color(backgroundRow, pixels, 1, 0);
+      column += pixels;
+    }
+  }
+
+  bmp.close();
   giveLcd();
+  giveSd();
   return true;
 }
 
@@ -339,6 +430,7 @@ void setup() {
 
   if (!SD.begin(chipSelect)) {
     mylcd.Set_Text_colour(WHITE);
+    mylcd.Set_Text_Back_colour(BLACK);
     mylcd.Set_Text_Size(2);
     mylcd.Print_String("SD Failed!", 10, 10);
     while (1);
@@ -352,8 +444,8 @@ void setup() {
   compareAndSetStartTime();   // 取代原本的 loadLastTime + parseCompileTime
   // --------------------------------------------
 
-  mylcd.Set_Draw_color(WHITE);
-  mylcd.Fill_Screen(WHITE);
+  mylcd.Set_Draw_color(BLACK);
+  mylcd.Fill_Screen(BLACK);
   drawUI();
 
   // 建立任務
@@ -509,7 +601,8 @@ static void drawBurnTimeLabelUnlocked() {
   int y = mylcd.Get_Display_Height() - 9;
   mylcd.Set_Text_Size(1);
   mylcd.Set_Text_colour(TEXT_COLOR);
-  mylcd.Set_Text_Back_colour(TEXT_COLOR);
+  mylcd.Set_Text_Back_colour(BLACK);
+  mylcd.Set_Text_Mode(true);
   mylcd.Print_String(buf, x, y);
 }
 
@@ -949,8 +1042,8 @@ bool clearCSV() {
 void drawUI() {
   int screenWidth = mylcd.Get_Display_Width();
   int screenHeight = mylcd.Get_Display_Height();
-  if (!clearWhiteRegion(0, 0, screenWidth, screenHeight)) {
-    Serial.println(F("[ui] unable to clear screen"));
+  if (!drawBackgroundRegion(0, 0, screenWidth, screenHeight)) {
+    Serial.println(F("[ui] unable to draw background"));
     return;
   }
   if (!takeLcd(2000)) {
@@ -959,8 +1052,9 @@ void drawUI() {
   }
   const char title[] = "12-Hour Temp/Hum Monitor";
   mylcd.Set_Text_Size(2);
-  mylcd.Set_Text_colour(TEXT_COLOR);
-  mylcd.Set_Text_Back_colour(TEXT_COLOR);
+  mylcd.Set_Text_colour(WHITE);
+  mylcd.Set_Text_Back_colour(BLACK);
+  mylcd.Set_Text_Mode(true);
   mylcd.Print_String(title, (screenWidth - strlen(title) * 12) / 2, 10);
   drawAxes();
   drawYAxisLabels();
@@ -1023,14 +1117,6 @@ static uint8_t readingCoverage(uint_farptr_t bitmapAddress, uint16_t offset,
   return (column & 1) ? packed & 0x0F : packed >> 4;
 }
 
-static uint16_t blendReadingColor(uint16_t color, uint8_t coverage) {
-  uint8_t inverse = 15 - coverage;
-  uint8_t red = (((color >> 11) & 0x1F) * coverage + 31 * inverse + 7) / 15;
-  uint8_t green = (((color >> 5) & 0x3F) * coverage + 63 * inverse + 7) / 15;
-  uint8_t blue = ((color & 0x1F) * coverage + 31 * inverse + 7) / 15;
-  return ((uint16_t)red << 11) | ((uint16_t)green << 5) | blue;
-}
-
 static void drawReadingTextUnlocked(const char* text, int x, int y, uint16_t color) {
   uint16_t colorRow[READING_FONT_MAX_WIDTH];
   uint_farptr_t bitmapAddress = pgm_get_far_address(READING_FONT_BITMAP);
@@ -1047,7 +1133,7 @@ static void drawReadingTextUnlocked(const char* text, int x, int y, uint16_t col
     for (uint8_t row = 0; row < READING_FONT_HEIGHT; row++) {
       for (uint8_t column = 0; column < glyphWidth; column++) {
         uint8_t coverage = readingCoverage(bitmapAddress, offset, rowBytes, row, column);
-        colorRow[column] = blendReadingColor(color, coverage);
+        colorRow[column] = coverage ? color : 0;
       }
 
       uint8_t column = 0;
@@ -1087,22 +1173,20 @@ void updateTopLine(float t, float h) {
   if (!changed && !topLineNeedsRedraw) return;
 
   int screen_w = mylcd.Get_Display_Width();
-  int availableWidth = screen_w - GRAPH_X;
-  int tempFieldWidth = availableWidth / 2;
-  int humFieldX = GRAPH_X + tempFieldWidth;
-  int humFieldWidth = screen_w - humFieldX;
   int tempWidth = readingTextWidth(temp_str);
   int humWidth = readingTextWidth(hum_str);
-  if (tempWidth > tempFieldWidth || humWidth > humFieldWidth) {
+  const int readoutMargin = 8;
+  const int readoutGap = 16;
+  int temp_x = readoutMargin;
+  int hum_x = screen_w - humWidth - readoutMargin;
+  if (temp_x + tempWidth + readoutGap > hum_x) {
     Serial.println(F("[display] readout does not fit"));
     return;
   }
 
   int text_y = GRAPH_Y - READING_FONT_HEIGHT - 2;
-  int temp_x = GRAPH_X + (tempFieldWidth - tempWidth) / 2;
-  int hum_x = humFieldX + (humFieldWidth - humWidth) / 2;
-  if (!clearWhiteRegion(GRAPH_X, text_y, screen_w - GRAPH_X, READING_FONT_HEIGHT)) {
-    Serial.println(F("[display] cannot clear readout background"));
+  if (!drawBackgroundRegion(0, text_y, screen_w, READING_FONT_HEIGHT)) {
+    Serial.println(F("[display] cannot restore readout background"));
     return;
   }
   if (!takeLcd(8000)) return;
@@ -1280,7 +1364,8 @@ void drawYAxisLabels() {
     int label = (TEMP_MAX - t < 2) ? TEMP_MAX : t;
     int y = tempToY(label);
     mylcd.Set_Text_colour(TEMP_COLOR);
-    mylcd.Set_Text_Back_colour(TEMP_COLOR);
+    mylcd.Set_Text_Back_colour(BLACK);
+    mylcd.Set_Text_Mode(true);
     char buf[8];
     sprintf(buf, "%dC", label);
     mylcd.Print_String(buf, 0, y - 6);
@@ -1291,7 +1376,8 @@ void drawYAxisLabels() {
   for (int h = HUM_MIN; h <= HUM_MAX; h += 10) {
     int y = humToY(h);
     mylcd.Set_Text_colour(HUM_COLOR);
-    mylcd.Set_Text_Back_colour(HUM_COLOR);
+    mylcd.Set_Text_Back_colour(BLACK);
+    mylcd.Set_Text_Mode(true);
     char buf[8];
     sprintf(buf, "%d%%", h);
     mylcd.Print_String(buf, 40, y - 6);
@@ -1385,7 +1471,8 @@ static int loadGraphPoints() {
 static void printText(const char* s, int x, int y, uint16_t textColor, uint8_t text_size) {
   mylcd.Set_Text_Size(text_size);
   mylcd.Set_Text_colour(textColor);
-  mylcd.Set_Text_Back_colour(textColor);
+  mylcd.Set_Text_Back_colour(BLACK);
+  mylcd.Set_Text_Mode(true);
   mylcd.Print_String(s, x, y);
 }
 
@@ -1463,8 +1550,9 @@ bool drawGraphFromSD() {
   int labelBottom = GRAPH_BOTTOM + GRAPH_TIME_LABEL_H - 2;
   int screenHeight = mylcd.Get_Display_Height();
   if (labelBottom >= screenHeight) labelBottom = screenHeight - 1;
-  if (!clearWhiteRegion(GRAPH_X, GRAPH_Y, GRAPH_W + 1, GRAPH_H + 1) ||
-      !clearWhiteRegion(GRAPH_X, labelTop, GRAPH_W + 1, labelBottom - labelTop + 1)) {
+  if (!drawBackgroundRegion(GRAPH_X, GRAPH_Y, GRAPH_W + 1, GRAPH_H + 1) ||
+      !drawBackgroundRegion(GRAPH_X, labelTop, GRAPH_W + 1, labelBottom - labelTop + 1)) {
+    Serial.println(F("[draw] cannot restore graph background"));
     return false;
   }
   return drawGraphPoints(count);
